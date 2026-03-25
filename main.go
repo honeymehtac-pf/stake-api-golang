@@ -15,13 +15,22 @@ const (
 	stakeToken   = "ByCZc3Y2cgAM2g658UoPUhEWEv5mBxfuaVDMnrYz16f77d4a"
 )
 
-// Filters sent by PF app via JSON body
+// ─────────────────────────────────────────────────────
+// REQUEST / RESPONSE STRUCTS
+// ─────────────────────────────────────────────────────
+
+// Filters sent by PF app for property list
 type PropertyFilters struct {
-	Page         int    `json:"page"`
-	PerPage      int    `json:"per_page"`
-	ListingType  string `json:"listing_type"`   // "rent" or "sale"
-	CountryCode  string `json:"country_code"`   // "IN", "US" etc
-	Status       string `json:"status"`         // "active", "inactive"
+	Page        int    `json:"page"`
+	PerPage     int    `json:"per_page"`
+	ListingType string `json:"listing_type"` // "rent" or "sale"
+	CountryCode string `json:"country_code"` // "IN", "US" etc
+	Status      string `json:"status"`       // "active", "inactive"
+}
+
+// Request body for property detail
+type PropertyDetailRequest struct {
+	PropertyID string `json:"property_id"`
 }
 
 // Generic response wrapper for PF app
@@ -31,28 +40,12 @@ type APIResponse struct {
 	Error   string      `json:"error,omitempty"`
 }
 
-// fetchFromStake calls Stake GET /properties with query params
-func fetchFromStake(filters PropertyFilters) (interface{}, error) {
-	// Build Stake URL with query params
-	params := url.Values{}
-	params.Set("page",     strconv.Itoa(filters.Page))
-	params.Set("per_page", strconv.Itoa(filters.PerPage))
-
-	// Only add optional filters if provided
-	if filters.ListingType != "" {
-		params.Set("listing_type", filters.ListingType)
-	}
-	if filters.CountryCode != "" {
-		params.Set("country_code", filters.CountryCode)
-	}
-	if filters.Status != "" {
-		params.Set("status", filters.Status)
-	}
-
-	fullURL := fmt.Sprintf("%s/properties?%s", stakeBaseURL, params.Encode())
+// ─────────────────────────────────────────────────────
+// HELPER - makeStakeRequest
+// ─────────────────────────────────────────────────────
+func makeStakeRequest(fullURL string) (interface{}, error) {
 	log.Printf("Calling Stake API: GET %s", fullURL)
 
-	// Stake API is always GET
 	req, err := http.NewRequest("GET", fullURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -89,24 +82,50 @@ func fetchFromStake(filters PropertyFilters) (interface{}, error) {
 	return result, nil
 }
 
-// Handler for POST /properties
-// PF App sends filters as JSON body
+// ─────────────────────────────────────────────────────
+// FUNCTION 1 - Fetch Properties List
+// ─────────────────────────────────────────────────────
+func fetchProperties(filters PropertyFilters) (interface{}, error) {
+	params := url.Values{}
+	params.Set("page",     strconv.Itoa(filters.Page))
+	params.Set("per_page", strconv.Itoa(filters.PerPage))
+
+	if filters.ListingType != "" {
+		params.Set("listing_type", filters.ListingType)
+	}
+	if filters.CountryCode != "" {
+		params.Set("country_code", filters.CountryCode)
+	}
+	if filters.Status != "" {
+		params.Set("status", filters.Status)
+	}
+
+	fullURL := fmt.Sprintf("%s/properties?%s", stakeBaseURL, params.Encode())
+	return makeStakeRequest(fullURL)
+}
+
+// ─────────────────────────────────────────────────────
+// FUNCTION 2 - Fetch Property Detail by ID
+// ─────────────────────────────────────────────────────
+func fetchPropertyDetail(propertyID string) (interface{}, error) {
+	fullURL := fmt.Sprintf("%s/properties/%s", stakeBaseURL, propertyID)
+	return makeStakeRequest(fullURL)
+}
+
+// ─────────────────────────────────────────────────────
+// HANDLER 1 - POST /properties
+// ─────────────────────────────────────────────────────
 func propertiesHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// ✅ Accept POST from PF app
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: "method not allowed, use POST"})
 		return
 	}
 
-	// ✅ Parse JSON body from PF app
-	var filters PropertyFilters
-
 	// Set defaults
-	filters.Page    = 1
-	filters.PerPage = 10
+	filters := PropertyFilters{Page: 1, PerPage: 10}
 
 	if err := json.NewDecoder(r.Body).Decode(&filters); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -114,20 +133,15 @@ func propertiesHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate page and per_page
-	if filters.Page <= 0 {
-		filters.Page = 1
-	}
-	if filters.PerPage <= 0 {
-		filters.PerPage = 10
-	}
+	if filters.Page <= 0    { filters.Page = 1 }
+	if filters.PerPage <= 0 { filters.PerPage = 10 }
 
-	log.Printf("Filters received: page=%d per_page=%d listing_type=%s country_code=%s status=%s",
+	log.Printf("Properties filters: page=%d per_page=%d listing_type=%s country_code=%s status=%s",
 		filters.Page, filters.PerPage, filters.ListingType, filters.CountryCode, filters.Status)
 
-	data, err := fetchFromStake(filters)
+	data, err := fetchProperties(filters)
 	if err != nil {
-		log.Printf("Error fetching from Stake: %v", err)
+		log.Printf("Error fetching properties: %v", err)
 		w.WriteHeader(http.StatusBadGateway)
 		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: err.Error()})
 		return
@@ -136,11 +150,56 @@ func propertiesHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(APIResponse{Success: true, Data: data})
 }
 
+// ─────────────────────────────────────────────────────
+// HANDLER 2 - POST /property-detail
+// ─────────────────────────────────────────────────────
+func propertyDetailHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: "method not allowed, use POST"})
+		return
+	}
+
+	var reqBody PropertyDetailRequest
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: "invalid JSON body: " + err.Error()})
+		return
+	}
+
+	if reqBody.PropertyID == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: "property_id is required"})
+		return
+	}
+
+	log.Printf("Fetching property detail for ID: %s", reqBody.PropertyID)
+
+	data, err := fetchPropertyDetail(reqBody.PropertyID)
+	if err != nil {
+		log.Printf("Error fetching property detail: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Error: err.Error()})
+		return
+	}
+
+	json.NewEncoder(w).Encode(APIResponse{Success: true, Data: data})
+}
+
+// ─────────────────────────────────────────────────────
+// MAIN
+// ─────────────────────────────────────────────────────
 func main() {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/properties", propertiesHandler)
+	mux.HandleFunc("/properties",      propertiesHandler)
+	mux.HandleFunc("/property-detail", propertyDetailHandler)
 
 	port := ":8080"
 	log.Printf("PF wrapper API running on http://localhost%s", port)
+	log.Printf("Endpoints:")
+	log.Printf("  POST http://localhost%s/properties", port)
+	log.Printf("  POST http://localhost%s/property-detail", port)
 	log.Fatal(http.ListenAndServe(port, mux))
 }
